@@ -710,7 +710,7 @@ export default function App() {
   return (
     <>
       <Scene />
-      <Hud />
+      <Hud onSend={(t) => void respond(t)} />
       <Boot />
       <Diagnostics />
       <Ignition onStart={() => void powerOn()} />
