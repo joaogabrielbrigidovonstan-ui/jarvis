@@ -3,6 +3,7 @@ import { getMic } from './audio'
 import { speakingNow, speakingSince } from './tts'
 import { startVad, type Vad } from './vad'
 import { caps } from './capabilities'
+import { createNativeRecognizer } from './nativeSpeech'
 
 /**
  * The voice loop.
@@ -398,8 +399,19 @@ export async function startVoice(h: VoiceHandlers): Promise<Voice> {
     )
     return { stop: () => {}, live: () => false }
   }
-  diag.engine = caps().stt ? 'elevenlabs' : 'browser'
-  return caps().stt ? startElevenVoice(h) : startBrowserVoice(h)
+
+  if (caps().stt) {
+    diag.engine = 'elevenlabs'
+    return startElevenVoice(h)
+  }
+
+  // In the packaged Android app the WebView exposes no SpeechRecognition, so
+  // try the platform's native recognizer before falling back to the browser.
+  const native = await startNativeVoice(h)
+  if (native) return native
+
+  diag.engine = 'browser'
+  return startBrowserVoice(h)
 }
 
 /** VAD + ElevenLabs Scribe. */
@@ -582,6 +594,76 @@ async function startElevenVoice(h: VoiceHandlers): Promise<Voice> {
       diag.running = false
     },
     live: () => vad?.live() ?? false,
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Native Android recognizer (used inside the packaged APK)                   */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The platform's own speech recognizer via the Capacitor plugin.
+ *
+ * The WebView has no SpeechRecognition, so in the APK this is the only working
+ * voice path. It reuses the same wake-word, echo and assembler logic as the
+ * browser engine — the plugin just delivers the words.
+ */
+async function startNativeVoice(h: VoiceHandlers): Promise<Voice | null> {
+  const assemble = makeAssembler({
+    emit: (text) => {
+      diag.dropped = ''
+      diag.accepted++
+      diag.holding = ''
+      h.onUtterance(text)
+    },
+    partial: (text) => h.onPartial(text),
+  })
+
+  let lastWake = 0
+
+  const rec = await createNativeRecognizer({
+    onPartial: (text) => h.onPartial(text),
+    onFinal: (text) => {
+      const mode = h.mode()
+      if (mode === 'deaf') return
+      diag.heard = text
+      diag.heardAt = Date.now()
+      if (isEcho(text, speakingNow())) {
+        drop('echo of his own voice')
+        return
+      }
+      if (mode === 'wake') {
+        assemble.cancel()
+        if (WAKE.test(text) && Date.now() - lastWake > WAKE_DEBOUNCE) {
+          lastWake = Date.now()
+          diag.wakes++
+          diag.dropped = ''
+          diag.accepted++
+          h.onWake(afterWake(text))
+        } else {
+          drop(`heard "${text.slice(-40)}" — not his name`)
+        }
+        return
+      }
+      assemble.feed(text, false)
+    },
+    onError: (message) => {
+      diag.lastError = 'native'
+      h.onError(message)
+    },
+  })
+
+  if (!rec) return null
+  diag.engine = 'native'
+  diag.running = true
+
+  return {
+    stop: () => {
+      void rec.stop()
+      assemble.cancel()
+      diag.running = false
+    },
+    live: () => true,
   }
 }
 
